@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Nimbus</title>
+<meta name="claude:search" content="Nimbus is a realistic real-time sky simulator for cloud watching. You drag to look around a volumetric cumulus sky with high cirrus, sunlight, haze and stars, and adjust time of day, cloud cover and wind. There is optional wind sound. Similar to a sky or weather screensaver.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@200;300;400&display=swap">
+<style>
+:root{--ink:#fff;--glass:rgba(10,20,40,.32);--line:rgba(255,255,255,.28);--bg:#0b1a3a;--sans:"Outfit",system-ui,sans-serif}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#060d20}}
+:root[data-theme="dark"]{--bg:#060d20}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-weight:300;overflow:hidden;-webkit-user-select:none;user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+#hint{position:fixed;left:0;right:0;top:calc(env(safe-area-inset-top,0px) + 28px);text-align:center;font-size:15px;letter-spacing:.04em;text-shadow:0 1px 14px rgba(10,20,50,.6);transition:opacity 1.2s;pointer-events:none}
+#panel{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 22px);transform:translateX(-50%);display:flex;gap:22px;align-items:center;flex-wrap:wrap;justify-content:center;width:max-content;max-width:calc(100% - 24px);padding:14px 22px;background:var(--glass);border:1px solid var(--line);border-radius:22px;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);transition:opacity .8s}
+body.idle #panel{opacity:0;pointer-events:none}
+label{display:flex;flex-direction:column;gap:6px;font-size:13px;letter-spacing:.03em}
+input[type=range]{width:130px;accent-color:#ffe2b0}
+button{font:400 14px var(--sans);color:var(--ink);background:rgba(255,255,255,.12);border:1px solid var(--line);border-radius:999px;padding:9px 18px;cursor:pointer}
+button:hover{background:rgba(255,255,255,.24)}
+button:focus-visible,input:focus-visible{outline:2px solid #ffe2b0;outline-offset:3px}
+.fail{position:fixed;inset:0;display:none;align-items:center;justify-content:center;padding:24px;text-align:center}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Moving sky"></canvas>
+<div id="hint">Drag to look around</div>
+<div id="panel">
+  <label>Time of day<input id="tm" type="range" min="0" max="1" step=".001" value=".2"></label>
+  <label>Cloud cover<input id="cv" type="range" min="0" max="1" step=".01" value=".55"></label>
+  <label>Wind<input id="wd" type="range" min="0" max="1" step=".01" value=".3"></label>
+  <button id="snd" aria-pressed="false">Sound off</button>
+</div>
+<div class="fail" id="fail">This sky needs WebGL, which your browser has turned off.</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const cv=$('c'),gl=cv.getContext('webgl',{antialias:false,powerPreference:'high-performance'});
+if(!gl)$('fail').style.display='flex';
+
+const FS=`precision highp float;
+uniform vec2 uRes;uniform float uTime,uW,uYaw,uPitch,uSunEl,uCov;
+vec3 wd;
+float hash(vec3 p){p=fract(p*.3183099+.1);p*=17.;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
+float noise(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
+return mix(mix(mix(hash(i),hash(i+vec3(1,0,0)),f.x),mix(hash(i+vec3(0,1,0)),hash(i+vec3(1,1,0)),f.x),f.y),
+mix(mix(hash(i+vec3(0,0,1)),hash(i+vec3(1,0,1)),f.x),mix(hash(i+vec3(0,1,1)),hash(i+vec3(1,1,1)),f.x),f.y),f.z);}
+float fbm(vec3 p,int o){float s=0.,a=.5,n=0.;for(int i=0;i<5;i++){if(i>=o)break;s+=a*noise(p);n+=a;p=p*2.02+vec3(1.7,.3,2.1);a*=.5;}return s/n;}
+float dens(vec3 p,int o){
+ float h=(p.y-1.)/1.8;
+ vec3 q=p+wd;
+ float w=noise(vec3(q.x*.11,q.z*.11,5.))*.6+noise(vec3(q.x*.27,q.z*.27,9.))*.4;
+ float b=fbm(q*vec3(.42,.8,.42)+vec3(0.,uTime*.012,0.),o);
+ float c=mix(.68,.34,uCov);
+ float s=b*(.75+.55*w)-c-.16*h;
+ float prof=smoothstep(0.,.1,h)*(1.-smoothstep(.55,1.,h*(1.25-.5*w)));
+ float d=clamp(s*5.,0.,1.)*prof;
+ if(o>=4&&d>.004){float e=noise(q*2.6)*.6+noise(q*5.9)*.4;d=clamp(d-(1.-d*.6)*e*.34,0.,1.);}
+ return d;
+}
+void main(){
+ vec2 p=(gl_FragCoord.xy-.5*uRes)/uRes.y;
+ vec3 fw=vec3(sin(uYaw)*cos(uPitch),sin(uPitch),cos(uYaw)*cos(uPitch));
+ vec3 rt=normalize(cross(vec3(0,1,0),fw));vec3 up=cross(fw,rt);
+ vec3 rd=normalize(fw+p.x*rt*1.15+p.y*up*1.15);
+ float se=uSunEl;
+ vec3 sun=normalize(vec3(cos(se)*sin(.6),sin(se),cos(se)*cos(.6)));
+ float dayF=smoothstep(-.14,.14,se),warm=1.-smoothstep(.08,.5,se);
+ float dl=smoothstep(-.05,.1,se);
+ vec3 sunC=mix(vec3(1.,.95,.85),vec3(1.,.45,.18),warm)*1.45;
+ vec3 zen=mix(vec3(.01,.02,.07),mix(vec3(.09,.28,.70),vec3(.14,.14,.40),warm),dayF);
+ vec3 hor=mix(vec3(.05,.06,.14),mix(vec3(.70,.84,.97),vec3(1.,.58,.36),warm),dayF);
+ float sd=max(dot(rd,sun),0.);
+ float glowF=smoothstep(-.2,.05,se);
+ vec3 sky=mix(zen,hor,pow(1.-clamp(rd.y,0.,1.),3.2));
+ sky+=sunC*glowF*(pow(sd,5.)*.14+pow(sd,60.)*.5)+sunC*7.*smoothstep(.9996,.9999,sd)*dl;
+ vec3 g3=floor(rd*230.);float stv=hash(g3);
+ sky+=vec3(step(.9987,stv)*(.5+.5*hash(g3+3.)))*(1.-dayF)*(1.-dayF)*smoothstep(0.,.15,rd.y);
+ vec3 col;
+ float az=atan(rd.x,rd.z);
+ float hl=.01+.011*sin(az*5.+1.)+.006*sin(az*13.+2.)+.003*sin(az*31.);
+ wd=vec3(uW*.9,0.,uW*.45);
+ if(rd.y<hl){
+  vec3 hz=hor*.34+sunC*.03*glowF;
+  col=mix(hz,vec3(.02,.03,.04),smoothstep(hl,hl-.25,rd.y))*(.22+.78*dayF);
+ }else{
+  float y=rd.y-hl;
+  // high cirrus
+  float tc=9./max(rd.y,.04);vec2 cu=rd.xz*tc*.07+vec2(uW*.05,uW*.02);
+  vec2 wp=vec2(noise(vec3(cu*.6,2.)),noise(vec3(cu*.6,7.)))-.5;
+  float cn=fbm(vec3((cu.x+wp.x*1.2)*.3,(cu.y+wp.y*1.2)*1.5,3.7),4);
+  float ca=smoothstep(.48,.8,cn)*.6*smoothstep(.03,.3,rd.y)*mix(.4,1.,uCov);
+  vec3 cc=sunC*dl*.8*(.6+1.2*pow(sd,6.))+mix(zen,hor,.4)*.7+.03;
+  vec3 sky2=mix(sky,cc,ca);
+  // cumulus slab
+  float dy=max(rd.y,.05);float t0=1./dy,t1=min(2.8/dy,t0+12.);
+  float dt=(t1-t0)/36.;
+  float t=t0+dt*fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453);
+  float T=1.;vec3 acc=vec3(0.);
+  float ph=1.+3.*pow(sd,8.)+6.*pow(sd,80.);
+  vec3 amb=(mix(zen,hor,.55)*.8+.1*dayF)*.9;
+  for(int i=0;i<36;i++){
+   vec3 pp=rd*t;
+   float d=dens(pp,4);
+   if(d>.01){
+    float ls=dens(pp+sun*.3,3)+dens(pp+sun*.7,3)+dens(pp+sun*1.4,3)*1.4;
+    float tr=exp(-ls*1.7)*.75+exp(-ls*.4)*.25;
+    float pw=.35+.9*(1.-exp(-d*3.5));
+    float h=clamp((pp.y-1.)/1.8,0.,1.);
+    vec3 lit=sunC*dl*tr*ph*pw+amb*(.5+.65*h);
+    float a=1.-exp(-d*dt*6.);
+    acc+=T*a*lit;T*=1.-a;
+    if(T<.02)break;
+   }
+   t+=dt;
+  }
+  vec3 withC=acc+T*sky2;
+  col=mix(sky2*.95+hor*.05,withC,smoothstep(0.,.22,y));
+ }
+ col=1.-exp(-col*1.2);
+ col=pow(col,vec3(.4545));
+ col*=1.-.3*dot(p,p)*1.4;
+ col+=(hash(vec3(gl_FragCoord.xy,uTime))-.5)*.022;
+ gl_FragColor=vec4(col,1.);
+}`;
+let U={},sc=Math.min(devicePixelRatio||1,2)*.6;
+if(gl){
+ const sh=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(o));return o};
+ const pr=gl.createProgram();
+ gl.attachShader(pr,sh(gl.VERTEX_SHADER,'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}'));
+ gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FS));gl.linkProgram(pr);gl.useProgram(pr);
+ gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+ const la=gl.getAttribLocation(pr,'a');gl.enableVertexAttribArray(la);gl.vertexAttribPointer(la,2,gl.FLOAT,false,0,0);
+ ['uRes','uTime','uW','uYaw','uPitch','uSunEl','uCov'].forEach(n=>U[n]=gl.getUniformLocation(pr,n));
+}
+function resize(){cv.width=Math.max(2,innerWidth*sc|0);cv.height=Math.max(2,innerHeight*sc|0);if(gl)gl.viewport(0,0,cv.width,cv.height)}
+addEventListener('resize',resize);resize();
+
+// look controls
+let yaw=.3,pit=.42,vy=0,vp=0,drag=false,lx=0,ly=0,lt=0,idleT=0;
+const wake=()=>{idleT=0;document.body.classList.remove('idle')};
+cv.addEventListener('pointerdown',e=>{drag=true;lx=e.clientX;ly=e.clientY;lt=performance.now();vy=vp=0;cv.setPointerCapture(e.pointerId);$('hint').style.opacity=0;wake()});
+cv.addEventListener('pointermove',e=>{wake();if(!drag)return;const n=performance.now(),dt=Math.max(1,n-lt)/1000;
+ const dx=(e.clientX-lx)*.0032,dy=(e.clientY-ly)*.0032;yaw-=dx;pit=Math.min(1.5,Math.max(-.12,pit+dy));
+ vy=vy*.6+(-dx/dt)*.4;vp=vp*.6+(dy/dt)*.4;lx=e.clientX;ly=e.clientY;lt=n});
+['pointerup','pointercancel'].forEach(k=>cv.addEventListener(k,()=>drag=false));
+addEventListener('keydown',wake);
+setTimeout(()=>$('hint').style.opacity=0,7000);
+
+// sound: soft wind
+let ac,gn,on=false;
+$('snd').onclick=()=>{
+ if(!ac){ac=new (window.AudioContext||window.webkitAudioContext)();
+  const b=ac.createBuffer(1,ac.sampleRate*4,ac.sampleRate),d=b.getChannelData(0);let l=0;
+  for(let i=0;i<d.length;i++){l=(l+.02*(Math.random()*2-1))/1.02;d[i]=l*3.5}
+  const s=ac.createBufferSource();s.buffer=b;s.loop=true;
+  const f=ac.createBiquadFilter();f.type='lowpass';f.frequency.value=650;
+  gn=ac.createGain();gn.gain.value=0;s.connect(f);f.connect(gn);gn.connect(ac.destination);s.start()}
+ if(ac.state==='suspended')ac.resume();
+ on=!on;$('snd').textContent=on?'Sound on':'Sound off';$('snd').setAttribute('aria-pressed',on)};
+
+let W=0,last=performance.now(),ema=16;
+function frame(now){
+ const dt=Math.min(.05,(now-last)/1000);last=now;ema=ema*.95+dt*1000*.05;
+ if(ema>28&&sc>.3){sc*=.85;resize();ema=16}
+ idleT+=dt;if(idleT>4&&!drag)document.body.classList.add('idle');
+ if(!drag){yaw+=vy*dt;pit=Math.min(1.5,Math.max(-.12,pit+vp*dt));const k=Math.exp(-3*dt);vy*=k;vp*=k}
+ else if(now-lt>80){vy=vp=0}
+ const wind=+$('wd').value,cov=+$('cv').value,tm=+$('tm').value;
+ W+=dt*(.02+wind*.5);
+ const se=1.1*Math.sin(Math.PI*tm)-.12;
+ if(gn)gn.gain.value+=((on?.04+.22*wind:0)-gn.gain.value)*.04;
+ const t=now/1000;
+ gl.uniform2f(U.uRes,cv.width,cv.height);gl.uniform1f(U.uTime,t);gl.uniform1f(U.uW,W);
+ gl.uniform1f(U.uYaw,yaw+.012*Math.sin(t*.21));gl.uniform1f(U.uPitch,pit+.008*Math.sin(t*.17+1));
+ gl.uniform1f(U.uSunEl,se);gl.uniform1f(U.uCov,cov);
+ gl.drawArrays(gl.TRIANGLES,0,3);
+ requestAnimationFrame(frame);
+}
+if(gl)requestAnimationFrame(frame);
+</script>
+</body>
+</html>
